@@ -414,6 +414,359 @@ def _why_match(meta, scent_query: str, note_hits=None) -> str:
     return " — ".join(bits)
 
 
+def _token_set(blob: str) -> set:
+    """Normalize notes/accords blob into comparable tokens."""
+    if not blob:
+        return set()
+    tokens = set()
+    for part in re.split(r"\s*\|\s*", blob):
+        raw = (part or "").strip().lower()
+        if not raw:
+            continue
+        # strip note_type prefix like "top:Vanilla"
+        if ":" in raw:
+            raw = raw.split(":", 1)[-1].strip()
+        if len(raw) >= 2:
+            tokens.add(raw)
+    return tokens
+
+
+def _jaccard(a: set, b: set) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    if inter == 0:
+        return 0.0
+    return inter / len(a | b)
+
+
+_doc_by_id_cache = None
+
+
+def _find_doc_by_perfume_id(store, perfume_id: int):
+    """Return (Document, metadata) for perfume_id from FAISS docstore, if present."""
+    global _doc_by_id_cache
+    perfume_id = int(perfume_id)
+    try:
+        if _doc_by_id_cache is None:
+            _doc_by_id_cache = {}
+            for doc_id in store.index_to_docstore_id.values():
+                doc = store.docstore.search(doc_id)
+                if doc is None:
+                    continue
+                meta = getattr(doc, "metadata", None) or {}
+                pid = meta.get("id")
+                if pid is not None:
+                    _doc_by_id_cache[int(pid)] = doc
+        doc = _doc_by_id_cache.get(perfume_id)
+        if doc is not None:
+            return doc, dict(doc.metadata or {})
+    except Exception as e:
+        print(f"docstore lookup failed: {e}")
+    return None, None
+
+
+def _seed_query_from_profile(name: str, short: str, notes_blob: str, accords_blob: str) -> str:
+    parts = [
+        name or "",
+        short or "",
+        f"آکوردها: {accords_blob}" if accords_blob else "",
+        f"نت‌های عطر: {notes_blob}" if notes_blob else "",
+        f"رایحه و بو: {notes_blob} {accords_blob}" if (notes_blob or accords_blob) else "",
+    ]
+    return "\n".join(p for p in parts if p).strip() or (name or "عطر")
+
+
+def _compare_why(seed_name: str, blend: float, shared_notes: list, shared_accords: list, meta: dict) -> str:
+    """Human comparative explanation vs the selected seed perfume."""
+    pct = int(max(1, min(99, round(float(blend) * 100))))
+    bits = [f"شباهت حدود {pct}٪ با «{seed_name}»"]
+    if shared_accords:
+        bits.append("آکورد مشترک: " + "، ".join(shared_accords[:5]))
+    if shared_notes:
+        bits.append("نت مشترک: " + "، ".join(shared_notes[:6]))
+    if not shared_accords and not shared_notes:
+        accords = meta.get("accords") or ""
+        if accords:
+            top = "، ".join(accords.split(" | ")[:3])
+            if top:
+                bits.append(f"حس نزدیک از نظر آکورد ({top})")
+        else:
+            bits.append("نزدیک از نظر توصیف و حس کلی رایحه")
+    return " — ".join(bits)
+
+
+def _ensure_doc_id_cache(store):
+    global _doc_by_id_cache
+    if _doc_by_id_cache is not None:
+        return
+    _find_doc_by_perfume_id(store, -1)
+
+
+def _find_doc_by_name(store, name: str):
+    """Best-effort FAISS doc match by perfume name."""
+    needle = (name or "").strip().lower()
+    if len(needle) < 2:
+        return None, None
+    try:
+        _ensure_doc_id_cache(store)
+        if _doc_by_id_cache:
+            exact = None
+            partial = None
+            for doc in _doc_by_id_cache.values():
+                dn = (doc.metadata.get("name") or "").strip().lower()
+                if not dn:
+                    continue
+                if dn == needle:
+                    exact = doc
+                    break
+                if needle in dn or dn in needle:
+                    partial = partial or doc
+            doc = exact or partial
+            if doc is not None:
+                return doc, dict(doc.metadata or {})
+        hits = store.similarity_search(name, k=25)
+        for doc in hits:
+            dn = (doc.metadata.get("name") or "").strip().lower()
+            if dn == needle or needle in dn or dn in needle:
+                return doc, dict(doc.metadata or {})
+    except Exception as e:
+        print(f"name lookup failed: {e}")
+    return None, None
+
+
+def find_similar_items(perfume_id, limit=None, budget=None, seed_name_hint=None):
+    """
+    Similar perfumes via RAG + attribute overlap (notes/accords).
+    Returns (seed_meta, items) or (None, []).
+    Works even if the seed has no sellable SKU in DB / is missing from FAISS id index.
+    """
+    from db import fetch_perfume_by_id, fetch_perfume_meta, fetch_scent_profiles
+
+    perfume_id = int(perfume_id)
+    need = max(1, int(limit if limit is not None else MIN_PERFUMES))
+    hint = (seed_name_hint or "").strip()
+
+    store = get_vector_store()
+    seed_doc, seed_meta = _find_doc_by_perfume_id(store, perfume_id)
+
+    if seed_meta is None and hint:
+        seed_doc, seed_meta = _find_doc_by_name(store, hint)
+
+    scent = {}
+    try:
+        scent = fetch_scent_profiles([perfume_id]).get(perfume_id) or {}
+    except Exception as e:
+        print(f"seed profile load failed: {e}")
+
+    if seed_meta is None:
+        row = None
+        try:
+            row = fetch_perfume_by_id(perfume_id)
+        except Exception as e:
+            print(f"fetch_perfume_by_id failed: {e}")
+        if row:
+            seed_doc = _row_to_document(row, scent)
+            seed_meta = dict(seed_doc.metadata)
+        else:
+            meta_row = None
+            try:
+                meta_row = fetch_perfume_meta(perfume_id)
+            except Exception as e:
+                print(f"fetch_perfume_meta failed: {e}")
+            if meta_row:
+                pid, name, short, desc, slug = meta_row
+                seed_doc = _row_to_document((pid, name, short, desc, 0, 0, slug or ""), scent)
+                seed_meta = dict(seed_doc.metadata)
+            elif hint:
+                seed_meta = {
+                    "id": perfume_id,
+                    "name": hint,
+                    "price": 0.0,
+                    "volume": 0.0,
+                    "slug": "",
+                    "link": SITE_BASE_URL,
+                    "short": "",
+                    "notes": scent.get("notes_blob", ""),
+                    "accords": scent.get("accords_blob", ""),
+                }
+                seed_doc = None
+            else:
+                return None, []
+
+    if scent.get("notes_blob"):
+        seed_meta["notes"] = scent["notes_blob"]
+    if scent.get("accords_blob"):
+        seed_meta["accords"] = scent["accords_blob"]
+    if hint and not (seed_meta.get("name") or "").strip():
+        seed_meta["name"] = hint
+
+    seed_name = (seed_meta.get("name") or hint or f"عطر #{perfume_id}").strip()
+    notes_blob = seed_meta.get("notes") or ""
+    accords_blob = seed_meta.get("accords") or ""
+    seed_notes = _token_set(notes_blob)
+    seed_accords = _token_set(accords_blob)
+
+    query = (seed_doc.page_content if seed_doc else "") or _seed_query_from_profile(
+        seed_name,
+        seed_meta.get("short") or "",
+        notes_blob,
+        accords_blob,
+    )
+
+    k = min(200, max(need * 20, 100))
+    try:
+        hits = store.similarity_search_with_score(query, k=k)
+    except Exception as e:
+        print(f"similar search failed: {e}")
+        return seed_meta, []
+
+    scored = []
+    for doc, dist in hits:
+        meta = dict(doc.metadata)
+        pid = meta.get("id")
+        if pid is None:
+            continue
+        try:
+            if int(pid) == perfume_id:
+                continue
+        except Exception:
+            continue
+        # Also skip exact same name as seed
+        if (meta.get("name") or "").strip().lower() == seed_name.lower():
+            continue
+        price = float(meta.get("price", 0) or 0)
+        vol = float(meta.get("volume", 0) or 0)
+        if price <= 0:
+            continue
+        if budget is not None and float(budget) > 0 and price > float(budget):
+            continue
+        if vol > 0 and vol < 30:
+            continue
+
+        cand_notes = _token_set(meta.get("notes") or "")
+        cand_accords = _token_set(meta.get("accords") or "")
+        note_sim = _jaccard(seed_notes, cand_notes)
+        accord_sim = _jaccard(seed_accords, cand_accords)
+        attr = 0.55 * note_sim + 0.45 * accord_sim
+        sem = 1.0 / (1.0 + float(dist))
+        # If seed has almost no scent attrs, lean on semantic score
+        if seed_notes or seed_accords:
+            blend = 0.55 * sem + 0.45 * attr
+        else:
+            blend = 0.90 * sem + 0.10 * attr
+
+        shared_notes = sorted(seed_notes & cand_notes)
+        shared_accords = sorted(seed_accords & cand_accords)
+        sim_pct = int(max(1, min(99, round(blend * 100))))
+
+        meta["score"] = blend
+        meta["sim_pct"] = sim_pct
+        meta["note_hits"] = shared_notes[:6]
+        meta["shared_accords"] = shared_accords[:5]
+        meta["why"] = _compare_why(seed_name, blend, shared_notes, shared_accords, meta)
+        if not meta.get("link"):
+            slug = meta.get("slug") or ""
+            meta["link"] = f"{SITE_BASE_URL}/{slug}" if slug else SITE_BASE_URL
+        scored.append(meta)
+
+    best = {}
+    for m in scored:
+        pid = m.get("id")
+        if pid not in best or m["score"] > best[pid]["score"]:
+            best[pid] = m
+
+    ranked = sorted(best.values(), key=lambda m: m["score"], reverse=True)[:need]
+
+    try:
+        ids = [int(m["id"]) for m in ranked if m.get("id") is not None]
+        if ids:
+            profiles = fetch_scent_profiles(ids)
+            for m in ranked:
+                cand_scent = profiles.get(int(m["id"])) or {}
+                if cand_scent.get("notes_blob"):
+                    m["notes"] = cand_scent["notes_blob"]
+                if cand_scent.get("accords_blob"):
+                    m["accords"] = cand_scent["accords_blob"]
+                cand_notes = _token_set(m.get("notes") or "")
+                cand_accords = _token_set(m.get("accords") or "")
+                shared_notes = sorted(seed_notes & cand_notes)
+                shared_accords = sorted(seed_accords & cand_accords)
+                m["note_hits"] = shared_notes[:6]
+                m["shared_accords"] = shared_accords[:5]
+                m["why"] = _compare_why(
+                    seed_name, m.get("score", 0), shared_notes, shared_accords, m
+                )
+    except Exception as e:
+        print(f"candidate profile enrich failed: {e}")
+
+    return seed_meta, ranked
+
+
+def find_by_scent_description(description, limit=None, budget=None):
+    """
+    Find similar perfumes from a free-text scent/perfume description (RAG + notes).
+    Budget is optional; when set, filters price <= budget.
+    """
+    text = (description or "").strip()
+    if not text:
+        return []
+
+    need = max(1, int(limit if limit is not None else MIN_PERFUMES))
+    expanded = expand_scent_query(text)
+    requested_notes = extract_requested_notes(text)
+    budget_f = float(budget) if budget is not None and float(budget) > 0 else None
+
+    try:
+        store = get_vector_store()
+        hits = store.similarity_search_with_score(expanded, k=min(180, max(need * 15, 90)))
+    except Exception as e:
+        print(f"description search failed: {e}")
+        return []
+
+    scored = []
+    for doc, dist in hits:
+        meta = dict(doc.metadata)
+        price = float(meta.get("price", 0) or 0)
+        vol = float(meta.get("volume", 0) or 0)
+        if price <= 0:
+            continue
+        if budget_f is not None and price > budget_f:
+            continue
+        if vol > 0 and vol < 30:
+            continue
+
+        sem = 1.0 / (1.0 + float(dist))
+        note_boost, note_hits = _notes_match_score(
+            requested_notes,
+            meta.get("notes") or "",
+            meta.get("accords") or "",
+        )
+        if requested_notes:
+            blend = 0.50 * sem + 0.50 * note_boost
+        else:
+            blend = 0.85 * sem + 0.15 * note_boost
+
+        meta["score"] = blend
+        meta["note_hits"] = note_hits
+        meta["why"] = _why_match(meta, expanded, note_hits=note_hits)
+        scored.append(meta)
+
+    best = {}
+    for m in scored:
+        pid = m.get("id")
+        if pid not in best or m["score"] > best[pid]["score"]:
+            best[pid] = m
+
+    ranked = sorted(best.values(), key=lambda m: m["score"], reverse=True)
+    if requested_notes:
+        with_notes = [m for m in ranked if m.get("note_hits")]
+        without = [m for m in ranked if not m.get("note_hits")]
+        ranked = with_notes + without
+
+    return ranked[:need]
+
+
 def recommend_items(user_text, budget=None, limit=None):
     """
     Scent-sensitive retrieval: notes/accords in index + hard note boost + budget mix.
@@ -428,7 +781,7 @@ def recommend_items(user_text, budget=None, limit=None):
         return None, None
 
     budget = float(budget)
-    need = max(int(limit or MIN_PERFUMES), 10)
+    need = max(1, int(limit if limit is not None else MIN_PERFUMES))
     scent = strip_budget_phrases(text)
     expanded = expand_scent_query(text)
     requested_notes = extract_requested_notes(text)
