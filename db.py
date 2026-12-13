@@ -1,13 +1,27 @@
 import os
 from contextlib import contextmanager
+from threading import RLock
 
 import psycopg2
-from psycopg2 import InterfaceError, OperationalError
+from psycopg2 import InterfaceError, OperationalError, sql
 from dotenv import load_dotenv
 
 load_dotenv()
 
-TABLE = os.getenv("DB_TABLE").strip()
+
+def _required_setting(name):
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        raise RuntimeError(f"Missing database setting: {name}")
+    return value if name == "DB_PASSWORD" else value.strip()
+
+
+def _perfume_table():
+    parts = _required_setting("DB_TABLE").split(".")
+    if len(parts) > 2 or any(not part for part in parts):
+        raise RuntimeError("DB_TABLE must be a table name or schema.table")
+    return sql.Identifier(*parts)
+
 
 EFFECTIVE_PRICE = """
 COALESCE(
@@ -23,21 +37,29 @@ COALESCE(
 """
 
 _conn = None
+_connection_lock = RLock()
 
 
 def _connect():
-    return psycopg2.connect(
-        host=os.getenv("DB_HOST").strip(),
-        port=os.getenv("DB_PORT").strip(),
-        database=os.getenv("DB_NAME").strip(),
-        user=os.getenv("DB_USER").strip(),
-        password=os.getenv("DB_PASSWORD").strip(),
+    conn = psycopg2.connect(
+        host=_required_setting("DB_HOST"),
+        port=_required_setting("DB_PORT"),
+        database=_required_setting("DB_NAME"),
+        user=_required_setting("DB_USER"),
+        password=_required_setting("DB_PASSWORD"),
+        sslmode=os.getenv("DB_SSLMODE", "prefer").strip(),
         connect_timeout=15,
         keepalives=1,
         keepalives_idle=30,
         keepalives_interval=10,
         keepalives_count=5,
     )
+    try:
+        conn.set_session(readonly=True)
+    except Exception:
+        conn.close()
+        raise
+    return conn
 
 
 def _close_conn():
@@ -70,38 +92,27 @@ def get_connection():
 
 def _db_run(fn):
     """Run fn(cursor); reconnect once if the server dropped the connection."""
-    last_err = None
     for attempt in range(2):
         try:
-            conn = get_connection()
-            with conn.cursor() as cur:
+            with db_cursor() as cur:
                 result = fn(cur)
-            conn.commit()
             return result
-        except (OperationalError, InterfaceError) as e:
-            last_err = e
-            _close_conn()
+        except (OperationalError, InterfaceError):
             if attempt == 1:
                 raise
-    raise last_err
 
 
 @contextmanager
 def db_cursor():
-    """Legacy helper — prefer _db_run for automatic retry."""
-    conn = get_connection()
-    cur = conn.cursor()
-    try:
-        yield cur
-        conn.commit()
-    except (OperationalError, InterfaceError):
-        _close_conn()
-        raise
-    finally:
+    """Keep transactions on the shared connection isolated between sessions."""
+    with _connection_lock:
         try:
-            cur.close()
-        except Exception:
-            pass
+            conn = get_connection()
+            with conn, conn.cursor() as cur:
+                yield cur
+        except (OperationalError, InterfaceError):
+            _close_conn()
+            raise
 
 
 def get_perfumes(budget, limit=10, min_ratio=0.35):
@@ -112,14 +123,14 @@ def get_perfumes(budget, limit=10, min_ratio=0.35):
 
     def _q(cursor):
         cursor.execute(
-            f"""
+            sql.SQL(f"""
             SELECT DISTINCT ON (p.id)
                 p.id,
                 p.name,
                 {EFFECTIVE_PRICE} AS price,
                 v.value_ml AS volume,
                 p.slug
-            FROM {TABLE} p
+            FROM {{table}} p
             JOIN shop_perfumevolume pv ON pv.perfume_id = p.id
             JOIN shop_volume v ON v.id = pv.volume_id
             WHERE p.status = 'published'
@@ -134,7 +145,7 @@ def get_perfumes(budget, limit=10, min_ratio=0.35):
                 p.id,
                 v.value_ml DESC,
                 {EFFECTIVE_PRICE} ASC
-            """,
+            """).format(table=_perfume_table()),
             (budget,),
         )
         return cursor.fetchall()
@@ -161,7 +172,7 @@ def fetch_perfume_docs(budget=None, limit=None):
 
     def _q(cursor):
         cursor.execute(
-            f"""
+            sql.SQL(f"""
             SELECT
                 p.id,
                 p.name,
@@ -170,7 +181,7 @@ def fetch_perfume_docs(budget=None, limit=None):
                 {EFFECTIVE_PRICE} AS price,
                 v.value_ml AS volume,
                 p.slug
-            FROM {TABLE} p
+            FROM {{table}} p
             JOIN shop_perfumevolume pv ON pv.perfume_id = p.id
             JOIN shop_volume v ON v.id = pv.volume_id
             WHERE p.status = 'published'
@@ -181,7 +192,7 @@ def fetch_perfume_docs(budget=None, limit=None):
               {budget_clause}
             ORDER BY p.id, price ASC
             {limit_clause}
-            """,
+            """).format(table=_perfume_table()),
             params or None,
         )
         return cursor.fetchall()
@@ -194,9 +205,9 @@ def fetch_scent_profiles(perfume_ids):
     if not perfume_ids:
         return {}
     ids = list({int(i) for i in perfume_ids})
-    profiles = {i: {"notes": [], "accords": [], "notes_blob": "", "accords_blob": ""} for i in ids}
 
     def _q(cursor):
+        profiles = {i: {"notes": [], "accords": [], "notes_blob": "", "accords_blob": ""} for i in ids}
         cursor.execute(
             """
             SELECT pn.perfume_id, n.name, COALESCE(pn.note_type, '')
@@ -268,16 +279,16 @@ def fetch_perfume_catalog():
 
     def _q(cursor):
         cursor.execute(
-            f"""
+            sql.SQL("""
             SELECT DISTINCT ON (p.id)
                 p.id,
                 p.name
-            FROM {TABLE} p
+            FROM {table} p
             WHERE p.status = 'published'
               AND p.deleted_at IS NULL
               AND COALESCE(p.name, '') <> ''
             ORDER BY p.id, p.name
-            """
+            """).format(table=_perfume_table())
         )
         return cursor.fetchall()
 
@@ -292,7 +303,7 @@ def fetch_perfume_by_id(perfume_id):
 
     def _q(cursor):
         cursor.execute(
-            f"""
+            sql.SQL(f"""
             SELECT
                 p.id,
                 p.name,
@@ -301,7 +312,7 @@ def fetch_perfume_by_id(perfume_id):
                 {EFFECTIVE_PRICE} AS price,
                 v.value_ml AS volume,
                 p.slug
-            FROM {TABLE} p
+            FROM {{table}} p
             JOIN shop_perfumevolume pv ON pv.perfume_id = p.id
             JOIN shop_volume v ON v.id = pv.volume_id
             WHERE p.id = %s
@@ -316,7 +327,7 @@ def fetch_perfume_by_id(perfume_id):
                 v.value_ml DESC,
                 {EFFECTIVE_PRICE} ASC
             LIMIT 1
-            """,
+            """).format(table=_perfume_table()),
             (perfume_id,),
         )
         return cursor.fetchone()
@@ -330,19 +341,19 @@ def fetch_perfume_meta(perfume_id):
 
     def _q(cursor):
         cursor.execute(
-            f"""
+            sql.SQL("""
             SELECT
                 p.id,
                 p.name,
                 COALESCE(p.short_description, '') AS short_description,
                 COALESCE(LEFT(p.description, 800), '') AS description,
                 p.slug
-            FROM {TABLE} p
+            FROM {table} p
             WHERE p.id = %s
               AND p.status = 'published'
               AND p.deleted_at IS NULL
             LIMIT 1
-            """,
+            """).format(table=_perfume_table()),
             (perfume_id,),
         )
         return cursor.fetchone()

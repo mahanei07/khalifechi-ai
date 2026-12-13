@@ -1,8 +1,11 @@
 """Descriptive perfume advisor — mixes natural-language taste with budget."""
+import json
 import os
 import re
-import shutil
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from zipfile import BadZipFile
 
 from dotenv import load_dotenv
 
@@ -21,20 +24,17 @@ LOCAL_EMBEDDING_MODEL = os.getenv(
 ).strip()
 EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "24").strip())
 
-AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
-AI_BASE_URL = os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1").strip()
-AI_MODEL = os.getenv("AI_MODEL", "openai/gpt-4o-mini").strip()
-
 SITE_BASE_URL = os.getenv("SITE_BASE_URL", "https://khalifechi.com").strip().rstrip("/")
 REBUILD_VECTORS = os.getenv("REBUILD_VECTORS", "false").strip().lower() == "true"
 MIN_PERFUMES = int(os.getenv("MIN_PERFUMES", "10").strip())
 USE_LOCAL_CACHE = os.getenv("USE_LOCAL_CACHE", "true").strip().lower() == "true"
 
 CACHE_DIR = Path(__file__).resolve().parent / ".cache" / "faiss"
+CACHE_FILENAME = "catalog-v1.npz"
 
 _vector_store = None
+_vector_store_lock = Lock()
 _embeddings = None
-_llm = None
 
 # Expand casual Persian descriptions into richer scent language for embeddings
 _QUERY_EXPANSIONS = [
@@ -122,38 +122,41 @@ def _normalize_digits(text: str) -> str:
     return (text or "").translate(table)
 
 
+def _normalize_budget_text(text: str) -> str:
+    return _normalize_digits(text).replace("٬", "").replace(",", "").replace("٫", ".")
+
+
+_MILLION_AMOUNT = r"(?<!\d)(\d+(?:[./]\d+)?)\s*(?:میلیون|مليون|ملیون)(?:\s*تومان)?"
+_RAW_BUDGET = r"بودج[^\d]{0,12}(\d{5,})(?!\d)(?:\s*تومان)?"
+_BUDGET_PREFIX = r"(?:بیشتر\s*از|تا\s+سقف|تا|حداکثر|کمتر\s*از|زیر|حدود)"
+
+
 def parse_budget_millions(text: str):
-    """Parse budget tomans from natural Persian (میلیون = money, not ml)."""
-    if not text:
+    """Parse amounts in tomans from Persian budget phrases."""
+    normalized = _normalize_budget_text(text)
+    match = (
+        re.search(rf"{_BUDGET_PREFIX}\s*{_MILLION_AMOUNT}", normalized)
+        or re.search(rf"بودج[^\d]{{0,20}}{_MILLION_AMOUNT}", normalized)
+        or re.search(_MILLION_AMOUNT, normalized)
+    )
+    if match:
+        whole, _, fraction = match[1].replace("/", ".").partition(".")
+        if len(whole) <= 12:
+            return int(whole) * 1_000_000 + int(fraction[:6].ljust(6, "0"))
         return None
-    t = _normalize_digits(text).replace("٬", "").replace(",", "")
-
-    patterns = [
-        r"(?:بیشتر\s*از|تا|حداکثر|کمتر\s*از|زیر|تا سقف|حدود)\s*(\d+(?:[./]\d+)?)\s*(?:میلیون|مليون|ملیون)",
-        r"بودج[^\d]{0,20}(\d+(?:[./]\d+)?)\s*(?:میلیون|مليون|ملیون)",
-        r"(\d+(?:[./]\d+)?)\s*(?:میلیون|مليون|ملیون)(?:\s*تومان)?",
-    ]
-    for pat in patterns:
-        m = re.search(pat, t, flags=re.IGNORECASE)
-        if m:
-            return int(float(m.group(1).replace("/", ".")) * 1_000_000)
-
-    m = re.search(r"بودج[^\d]{0,12}(\d{5,})", t)
-    if m:
-        return int(m.group(1))
+    match = re.search(_RAW_BUDGET, normalized)
+    if match and len(match[1]) <= 18:
+        return int(match[1])
     return None
 
 
 def strip_budget_phrases(text: str) -> str:
     if not text:
         return ""
-    t = text
-    t = re.sub(
-        r"(?:بیشتر\s*از|تا|حداکثر|کمتر\s*از|زیر|تا سقف)?\s*\d+(?:[./]\d+)?\s*(?:میلیون|مليون|ملیون)(?:\s*تومان)?",
-        " ",
-        t,
-        flags=re.IGNORECASE,
-    )
+    t = _normalize_digits(text).replace("٬", "").replace("٫", ".")
+    t = re.sub(r"(?<=\d),(?=\d)", "", t)
+    t = re.sub(rf"{_BUDGET_PREFIX}?\s*{_MILLION_AMOUNT}", " ", t)
+    t = re.sub(rf"\s*{_RAW_BUDGET}", " ", t)
     t = re.sub(r"بودج[ه‌ه]?(?:\s*[‌\u200c]?م(?:ام|ن|و)?)?", " ", t)
     t = re.sub(r"\s+", " ", t).strip(" ‌\u200c")
     return t.strip()
@@ -184,9 +187,9 @@ def _get_note_catalog():
         from db import fetch_all_note_names
 
         _note_catalog_cache = fetch_all_note_names()
-    except Exception as e:
-        print(f"note catalog load failed: {e}")
-        _note_catalog_cache = []
+    except Exception:
+        print("Note catalog load failed")
+        return []
     return _note_catalog_cache
 
 
@@ -316,10 +319,52 @@ def _build_vector_store():
         raise RuntimeError("No perfume documents found in database")
     store = FAISS.from_documents(docs, _get_embeddings())
     if USE_LOCAL_CACHE:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        store.save_local(str(CACHE_DIR))
-        print(f"Saved FAISS cache ({len(docs)} docs) -> {CACHE_DIR}")
+        try:
+            _save_vector_cache(store, docs)
+        except OSError:
+            print("Could not save perfume vector cache")
     return store
+
+
+def _save_vector_cache(store, docs):
+    import numpy as np
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    metadata = json.dumps({
+        "model": LOCAL_EMBEDDING_MODEL,
+        "documents": [doc.model_dump() for doc in docs],
+    }, ensure_ascii=False)
+    with NamedTemporaryFile(dir=CACHE_DIR, suffix=".npz", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        np.savez_compressed(tmp_path, metadata=metadata,
+                            vectors=store.index.reconstruct_n(0, len(docs)))
+        tmp_path.replace(CACHE_DIR / CACHE_FILENAME)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _load_vector_cache(path):
+    import faiss
+    import numpy as np
+    from langchain_community.docstore.in_memory import InMemoryDocstore
+    from langchain_community.vectorstores import FAISS
+    from langchain_core.documents import Document
+
+    with np.load(path, allow_pickle=False) as cache:
+        metadata = json.loads(cache["metadata"].item())
+        if not isinstance(metadata, dict) or metadata.get("model") != LOCAL_EMBEDDING_MODEL:
+            raise ValueError("Cache model differs from configured model")
+        docs = [Document.model_validate(doc) for doc in metadata["documents"]]
+        vectors = cache["vectors"]
+    if (vectors.ndim != 2 or vectors.shape[0] != len(docs) or not vectors.size
+            or vectors.dtype != np.float32 or not np.isfinite(vectors).all()):
+        raise ValueError("Invalid cached vectors")
+    index = faiss.IndexFlatL2(vectors.shape[1])
+    index.add(vectors)
+    doc_ids = {i: str(i) for i in range(len(docs))}
+    return FAISS(_get_embeddings(), index,
+                 InMemoryDocstore({doc_ids[i]: doc for i, doc in enumerate(docs)}), doc_ids)
 
 
 def _resolve_device():
@@ -351,22 +396,18 @@ def _get_embeddings():
 
 def get_vector_store():
     global _vector_store
-    if _vector_store is not None:
+    with _vector_store_lock:
+        if _vector_store is not None:
+            return _vector_store
+        path = CACHE_DIR / CACHE_FILENAME
+        if USE_LOCAL_CACHE and not REBUILD_VECTORS and path.is_file():
+            try:
+                _vector_store = _load_vector_cache(path)
+            except (OSError, EOFError, ValueError, TypeError, KeyError, BadZipFile):
+                print("Perfume vector cache is invalid; rebuilding")
+        if _vector_store is None:
+            _vector_store = _build_vector_store()
         return _vector_store
-    from langchain_community.vectorstores import FAISS
-
-    if REBUILD_VECTORS and CACHE_DIR.exists():
-        shutil.rmtree(CACHE_DIR)
-    if USE_LOCAL_CACHE and CACHE_DIR.exists() and any(CACHE_DIR.iterdir()):
-        print(f"Loading FAISS cache from {CACHE_DIR}")
-        _vector_store = FAISS.load_local(
-            str(CACHE_DIR),
-            _get_embeddings(),
-            allow_dangerous_deserialization=True,
-        )
-    else:
-        _vector_store = _build_vector_store()
-    return _vector_store
 
 
 def format_perfume_list(items):
@@ -461,8 +502,8 @@ def _find_doc_by_perfume_id(store, perfume_id: int):
         doc = _doc_by_id_cache.get(perfume_id)
         if doc is not None:
             return doc, dict(doc.metadata or {})
-    except Exception as e:
-        print(f"docstore lookup failed: {e}")
+    except Exception:
+        print("docstore lookup failed")
     return None, None
 
 
@@ -530,8 +571,8 @@ def _find_doc_by_name(store, name: str):
             dn = (doc.metadata.get("name") or "").strip().lower()
             if dn == needle or needle in dn or dn in needle:
                 return doc, dict(doc.metadata or {})
-    except Exception as e:
-        print(f"name lookup failed: {e}")
+    except Exception:
+        print("name lookup failed")
     return None, None
 
 
@@ -556,15 +597,15 @@ def find_similar_items(perfume_id, limit=None, budget=None, seed_name_hint=None)
     scent = {}
     try:
         scent = fetch_scent_profiles([perfume_id]).get(perfume_id) or {}
-    except Exception as e:
-        print(f"seed profile load failed: {e}")
+    except Exception:
+        print("seed profile load failed")
 
     if seed_meta is None:
         row = None
         try:
             row = fetch_perfume_by_id(perfume_id)
-        except Exception as e:
-            print(f"fetch_perfume_by_id failed: {e}")
+        except Exception:
+            print("fetch_perfume_by_id failed")
         if row:
             seed_doc = _row_to_document(row, scent)
             seed_meta = dict(seed_doc.metadata)
@@ -572,8 +613,8 @@ def find_similar_items(perfume_id, limit=None, budget=None, seed_name_hint=None)
             meta_row = None
             try:
                 meta_row = fetch_perfume_meta(perfume_id)
-            except Exception as e:
-                print(f"fetch_perfume_meta failed: {e}")
+            except Exception:
+                print("fetch_perfume_meta failed")
             if meta_row:
                 pid, name, short, desc, slug = meta_row
                 seed_doc = _row_to_document((pid, name, short, desc, 0, 0, slug or ""), scent)
@@ -617,8 +658,8 @@ def find_similar_items(perfume_id, limit=None, budget=None, seed_name_hint=None)
     k = min(200, max(need * 20, 100))
     try:
         hits = store.similarity_search_with_score(query, k=k)
-    except Exception as e:
-        print(f"similar search failed: {e}")
+    except Exception:
+        print("similar search failed")
         return seed_meta, []
 
     scored = []
@@ -697,8 +738,8 @@ def find_similar_items(perfume_id, limit=None, budget=None, seed_name_hint=None)
                 m["why"] = _compare_why(
                     seed_name, m.get("score", 0), shared_notes, shared_accords, m
                 )
-    except Exception as e:
-        print(f"candidate profile enrich failed: {e}")
+    except Exception:
+        print("candidate profile enrich failed")
 
     return seed_meta, ranked
 
@@ -720,8 +761,8 @@ def find_by_scent_description(description, limit=None, budget=None):
     try:
         store = get_vector_store()
         hits = store.similarity_search_with_score(expanded, k=min(180, max(need * 15, 90)))
-    except Exception as e:
-        print(f"description search failed: {e}")
+    except Exception:
+        print("description search failed")
         return []
 
     scored = []
@@ -834,8 +875,8 @@ def recommend_items(user_text, budget=None, limit=None):
             ranked = with_notes + without
 
         picked = ranked[:need]
-    except Exception as e:
-        print(f"semantic recommend failed: {e}")
+    except Exception:
+        print("semantic recommend failed")
         picked = []
 
     if len(picked) < need:

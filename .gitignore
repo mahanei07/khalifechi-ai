@@ -218,3 +218,37 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local configuration, credentials, catalog exports and generated indexes
+.env.*
+!.env.example
+.envrc.*
+credentials/
+secrets/
+credentials.json
+secrets.toml
+*.pem
+*.key
+*.p12
+*.pfx
+*.pgpass
+data/
+datasets/
+private/
+exports/
+backups/
+*.dump
+*.sql
+*.sql.gz
+*.csv
+*.tsv
+*.xlsx
+*.parquet
+*.jsonl
+*.sqlite*
+*.db
+*.db-journal
+*.faiss
+*.pkl
+*.pickle
+*.npz

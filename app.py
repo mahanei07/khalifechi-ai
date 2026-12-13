@@ -1,6 +1,7 @@
 import os
 import re
 from html import escape
+from urllib.parse import urlsplit
 
 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
     _v = os.environ.get(_k)
@@ -13,40 +14,29 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from perfume_engine import (  # noqa: E402
+    _normalize_budget_text,
     find_by_scent_description,
     find_similar_items,
     format_price,
     get_vector_store,
+    parse_budget_millions,
     recommend_items,
 )
 
 SITE_BASE_URL = os.getenv("SITE_BASE_URL", "https://khalifechi.com").strip().rstrip("/")
 
 
-def _normalize_digits(text: str) -> str:
-    """Convert Persian/Arabic digits to ASCII."""
-    table = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-    return (text or "").translate(table)
-
-
-def parse_budget_millions(text: str):
-    """Parse budget tomans from natural Persian (میلیون = money)."""
-    if not text:
-        return None
-    t = _normalize_digits(text).replace("٬", "").replace(",", "")
-    patterns = [
-        r"(?:بیشتر\s*از|تا|حداکثر|کمتر\s*از|زیر|تا سقف|حدود)\s*(\d+(?:[./]\d+)?)\s*(?:میلیون|مليون|ملیون)",
-        r"بودج[^\d]{0,20}(\d+(?:[./]\d+)?)\s*(?:میلیون|مليون|ملیون)",
-        r"(\d+(?:[./]\d+)?)\s*(?:میلیون|مليون|ملیون)(?:\s*تومان)?",
-    ]
-    for pat in patterns:
-        m = re.search(pat, t, flags=re.IGNORECASE)
-        if m:
-            return int(float(m.group(1).replace("/", ".")) * 1_000_000)
-    m = re.search(r"بودج[^\d]{0,12}(\d{5,})", t)
-    if m:
-        return int(m.group(1))
-    return None
+def _safe_link(value):
+    for candidate in (value, SITE_BASE_URL):
+        if not candidate or any(ord(char) < 32 or ord(char) == 127 for char in candidate):
+            continue
+        try:
+            url = urlsplit(candidate)
+            if url.scheme in {"http", "https"} and url.hostname and url.username is None:
+                return escape(candidate, quote=True)
+        except ValueError:
+            continue
+    return "#"
 
 
 EXAMPLES = [
@@ -55,6 +45,85 @@ EXAMPLES = [
     ("تابستانی محل کار · تا ۸ میلیون", "عطر خنک تابستونی برای محل کار، بودجه حدود ۸ میلیون تومان"),
     ("زنانه مهمانی · تا ۱۵ میلیون", "عطر زنانه گل‌دار برای مهمانی شب، تا ۱۵ میلیون"),
 ]
+
+# Guided chatbot — 5 practical questions, then summary + count
+CHAT_QUESTIONS = [
+    {
+        "key": "gender",
+        "text": "سؤال ۱ از ۵: عطر بیشتر برای چه کسی‌ست؟",
+        "options": ["مردانه", "زنانه", "یونیسکس"],
+    },
+    {
+        "key": "occasion",
+        "text": "سؤال ۲ از ۵: بیشتر کجا و کی استفاده می‌شه؟",
+        "options": ["روزانه / محل کار", "مهمانی و شب", "قرار خاص", "همه‌جا و همه‌وقت"],
+    },
+    {
+        "key": "season",
+        "text": "سؤال ۳ از ۵: فصل یا حس کلی‌ش چی باشه؟",
+        "options": ["بهاری / خنک", "تابستانی / تازه", "پاییزی / گرم", "زمستانی / سنگین", "فرقی نداره"],
+    },
+    {
+        "key": "scent",
+        "text": "سؤال ۴ از ۵: چه نوع رایحه‌ای بیشتر دوست داری؟",
+        "options": [
+            "خنک و مرکباتی",
+            "گلی و رمانتیک",
+            "وانیلی و شیرین",
+            "چوبی و خشک",
+            "عودی و شرقی",
+            "چرمی و سنگین",
+        ],
+    },
+    {
+        "key": "budget",
+        "text": "سؤال ۵ از ۵: سقف بودجه‌ت حدوداً چقدره؟",
+        "options": [
+            "تا ۵ میلیون",
+            "تا ۱۰ میلیون",
+            "تا ۲۰ میلیون",
+            "تا ۴۰ میلیون",
+            "بیشتر از ۴۰ میلیون",
+        ],
+    },
+]
+
+CHAT_BUDGET_MAP = {
+    "تا ۵ میلیون": 5_000_000,
+    "تا ۱۰ میلیون": 10_000_000,
+    "تا ۲۰ میلیون": 20_000_000,
+    "تا ۴۰ میلیون": 40_000_000,
+    "بیشتر از ۴۰ میلیون": 80_000_000,
+}
+
+CHAT_KEYWORDS = {
+    "gender": [
+        (["مردانه", "مرد", "آقا", "پسر", "masculine", "him", "آقایون"], "مردانه"),
+        (["زنانه", "زن", "خانم", "دختر", "feminine", "her", "بانو"], "زنانه"),
+        (["یونیسکس", "unisex", "هر دو", "مشترک", "هردو"], "یونیسکس"),
+    ],
+    "occasion": [
+        (["روزانه", "اداره", "محل کار", "کار", "دفتر", "office"], "روزانه / محل کار"),
+        (["مهمانی", "شب", "عروسی", "کلاب", "party"], "مهمانی و شب"),
+        (["قرار", "خاص", "رومانتیک", "date"], "قرار خاص"),
+        (["همه جا", "همه‌جا", "عمومی", "همیشه", "هر جا"], "همه‌جا و همه‌وقت"),
+    ],
+    "season": [
+        (["بهار", "بهاری", "خنک بهار"], "بهاری / خنک"),
+        (["تابستان", "تابستونی", "تابستانی", "ساحل"], "تابستانی / تازه"),
+        (["پاییز", "پاییزی"], "پاییزی / گرم"),
+        (["زمستان", "زمستونی", "زمستانی", "سرد"], "زمستانی / سنگین"),
+        (["فرقی", "مهم نیست", "هر فصل", "همه فصل"], "فرقی نداره"),
+    ],
+    "scent": [
+        (["مرکبات", "لیمو", "خنک", "ترنج", "برگاموت", "citrus"], "خنک و مرکباتی"),
+        (["گل", "گلی", "رز", "یاس", "floral", "رمانتیک"], "گلی و رمانتیک"),
+        (["وانیل", "شیرین", "gourmand", "شکلات"], "وانیلی و شیرین"),
+        (["چوب", "چوبی", "صندل", "سدر", "woody"], "چوبی و خشک"),
+        (["عود", "شرقی", "oriental", "زعفران"], "عودی و شرقی"),
+        (["چرم", "لدر", "leather", "سنگین چرم"], "چرمی و سنگین"),
+    ],
+}
 
 st.set_page_config(
     page_title="خلیفه‌چی | مشاور عطر",
@@ -290,6 +359,11 @@ html, body, [class*="css"], .stApp, .block-container, .stMarkdown, .stMarkdown p
   background: linear-gradient(180deg, #e8f0fb 0%, #f4f8fd 55%, #ffffff 100%);
 }
 
+.win-shell.win-purple {
+  border: 2px solid #5b2d8e;
+  background: linear-gradient(180deg, #f3eef9 0%, #f8f4fc 55%, #ffffff 100%);
+}
+
 .win-head {
   display: flex;
   align-items: center;
@@ -310,6 +384,10 @@ html, body, [class*="css"], .stApp, .block-container, .stMarkdown, .stMarkdown p
 
 .win-head.win-blue {
   background: linear-gradient(135deg, #163a6b 0%, #2a6fbf 100%);
+}
+
+.win-head.win-purple {
+  background: linear-gradient(135deg, #4a1f75 0%, #7a3fb0 100%);
 }
 
 .win-head-text {
@@ -348,10 +426,12 @@ html, body, [class*="css"], .stApp, .block-container, .stMarkdown, .stMarkdown p
 .win-shell.win-green .section-label { color: #2f6b5a; }
 .win-shell.win-red .section-label { color: #8a3030; }
 .win-shell.win-blue .section-label { color: #2f5080; }
+.win-shell.win-purple .section-label { color: #5b3a7a; }
 
 .win-shell.win-green .hint { color: #3d6b5c; }
 .win-shell.win-red .hint { color: #8a4545; }
 .win-shell.win-blue .hint { color: #3d5a80; }
+.win-shell.win-purple .hint { color: #5e4578; }
 
 .summary.summary-desc {
   background: rgba(11, 90, 74, 0.08);
@@ -366,6 +446,11 @@ html, body, [class*="css"], .stApp, .block-container, .stMarkdown, .stMarkdown p
 .summary.summary-scent {
   background: rgba(30, 77, 140, 0.08);
   border-color: rgba(30, 77, 140, 0.2);
+}
+
+.summary.summary-chat {
+  background: rgba(91, 45, 142, 0.08);
+  border-color: rgba(91, 45, 142, 0.22);
 }
 
 .picked-card {
@@ -546,6 +631,61 @@ div[data-testid="stElementContainer"]:has(#tog-blue) + div button {
   margin-bottom: 1rem !important;
   font-weight: 700 !important;
 }
+
+div[data-testid="stElementContainer"]:has(#tog-purple) + div button {
+  background: #5b2d8e !important;
+  color: #fff !important;
+  border: 2px solid #5b2d8e !important;
+  border-radius: 0 0 14px 14px !important;
+  margin-top: -0.35rem !important;
+  margin-bottom: 1rem !important;
+  font-weight: 700 !important;
+}
+
+/* Chatbot bubbles */
+.chat-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin: 0.5rem 0 1rem;
+  max-height: 420px;
+  overflow-y: auto;
+  padding: 0.35rem 0.15rem;
+  direction: rtl;
+}
+
+.chat-bubble {
+  max-width: 92%;
+  padding: 0.75rem 0.95rem;
+  border-radius: 16px;
+  line-height: 1.75;
+  font-size: 0.92rem;
+  font-family: 'Vazirmatn', sans-serif;
+}
+
+.chat-bubble.bot {
+  align-self: flex-end;
+  background: rgba(91, 45, 142, 0.09);
+  border: 1px solid rgba(91, 45, 142, 0.18);
+  color: var(--ink);
+  border-bottom-left-radius: 6px;
+}
+
+.chat-bubble.user {
+  align-self: flex-start;
+  background: #5b2d8e;
+  color: #fff;
+  border-bottom-right-radius: 6px;
+}
+
+.chat-bubble .who {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  opacity: 0.75;
+  margin-bottom: 0.25rem;
+}
+
 
 /* Streamlit markdown wrappers sometimes force LTR */
 div[data-testid="stMarkdownContainer"],
@@ -752,6 +892,14 @@ def load_perfume_catalog():
     return fetch_perfume_catalog()
 
 
+def _get_recommendations(query, budget, limit):
+    try:
+        return recommend_items(query, budget=budget, limit=limit)
+    except Exception:
+        st.error("دریافت پیشنهادها موقتاً ممکن نیست.")
+        return budget, []
+
+
 def render_perfume_cards(items, rank_prefix="پیشنهاد"):
     rows = [items[i : i + 2] for i in range(0, len(items), 2)]
     delay = 0
@@ -764,7 +912,7 @@ def render_perfume_cards(items, rank_prefix="پیشنهاد"):
                 why = escape(item.get("why") or "متناسب با انتخاب شما")
                 vol = item.get("volume", 0)
                 price = item.get("price", 0)
-                link = escape(item.get("link") or SITE_BASE_URL, quote=True)
+                link = _safe_link(item.get("link"))
                 note_hits = item.get("note_hits") or []
                 sim_pct = item.get("sim_pct")
                 if sim_pct is None:
@@ -851,7 +999,7 @@ def render_vs_comparisons(seed: dict, items: list):
             sim_pct = item.get("similarity_pct", 0)
         vol = item.get("volume", 0)
         price = item.get("price", 0)
-        link = escape(item.get("link") or SITE_BASE_URL, quote=True)
+        link = _safe_link(item.get("link"))
 
         shared_bits = []
         if shared_accords:
@@ -944,8 +1092,218 @@ def window_open(theme: str, title: str, subtitle: str, state_key: str, default: 
     return bool(st.session_state[state_key])
 
 
+def _init_chatbot_state():
+    if "chat_step" not in st.session_state:
+        st.session_state.chat_step = 0
+    if "chat_answers" not in st.session_state:
+        st.session_state.chat_answers = {}
+    if "chat_messages" not in st.session_state:
+        st.session_state.chat_messages = [
+            {
+                "role": "bot",
+                "text": "سلام! من مشاور عطر خلیفه‌چی‌ام. با ۵ سؤال کاربردی کمکت می‌کنم عطر مناسبت را پیدا کنم.",
+            }
+        ]
+    if "chat_results" not in st.session_state:
+        st.session_state.chat_results = None
+    if "chat_count" not in st.session_state:
+        st.session_state.chat_count = 5
+
+
+def _reset_chatbot():
+    st.session_state.chat_step = 0
+    st.session_state.chat_answers = {}
+    st.session_state.chat_messages = [
+        {
+            "role": "bot",
+            "text": "از اول شروع می‌کنیم. با ۵ سؤال کاربردی کمکت می‌کنم عطر مناسبت را پیدا کنم.",
+        }
+    ]
+    st.session_state.chat_results = None
+    st.session_state.chat_count = 5
+
+
+def _chat_append(role: str, text: str):
+    st.session_state.chat_messages.append({"role": role, "text": text})
+
+
+def _render_chat_messages():
+    parts = ['<div class="chat-wrap">']
+    for msg in st.session_state.chat_messages:
+        role = msg.get("role") or "bot"
+        who = "مشاور" if role == "bot" else "شما"
+        cls = "bot" if role == "bot" else "user"
+        parts.append(
+            f'<div class="chat-bubble {cls}"><span class="who">{who}</span>'
+            f"{escape(msg.get('text') or '')}</div>"
+        )
+    parts.append("</div>")
+    st.markdown("\n".join(parts), unsafe_allow_html=True)
+
+
+def _build_chat_summary(answers: dict) -> str:
+    labels = {
+        "gender": "مخاطب",
+        "occasion": "موقعیت",
+        "season": "فصل / حس",
+        "scent": "نوع رایحه",
+        "budget": "بودجه",
+    }
+    lines = ["جمع‌بندی انتخاب‌هات:"]
+    for key, label in labels.items():
+        val = answers.get(key)
+        if val:
+            lines.append(f"• {label}: {val}")
+    return "\n".join(lines)
+
+
+def _build_chat_query(answers: dict) -> tuple[str, int]:
+    """Compose natural-language query + budget from chatbot answers."""
+    gender = answers.get("gender") or ""
+    occasion = answers.get("occasion") or ""
+    season = answers.get("season") or ""
+    scent = answers.get("scent") or ""
+    budget_label = answers.get("budget") or ""
+    budget = CHAT_BUDGET_MAP.get(budget_label) or _parse_chat_budget(budget_label) or 20_000_000
+
+    season_map = {
+        "بهاری / خنک": "بهاری خنک",
+        "تابستانی / تازه": "تابستانی تازه خنک",
+        "پاییزی / گرم": "پاییزی گرم",
+        "زمستانی / سنگین": "زمستانی گرم سنگین",
+        "فرقی نداره": "",
+    }
+    scent_map = {
+        "خنک و مرکباتی": "رایحه خنک مرکباتی تازه",
+        "گلی و رمانتیک": "رایحه گل‌دار رمانتیک",
+        "وانیلی و شیرین": "رایحه وانیلی شیرین",
+        "چوبی و خشک": "رایحه چوبی خشک",
+        "عودی و شرقی": "رایحه عودی شرقی",
+        "چرمی و سنگین": "رایحه چرمی سنگین",
+    }
+    occasion_map = {
+        "روزانه / محل کار": "برای استفاده روزانه و محل کار",
+        "مهمانی و شب": "برای مهمانی و شب",
+        "قرار خاص": "برای قرار خاص",
+        "همه‌جا و همه‌وقت": "برای استفاده عمومی",
+    }
+
+    bits = [
+        f"عطر {gender}".strip(),
+        occasion_map.get(occasion, occasion),
+        season_map.get(season, season),
+        scent_map.get(scent, scent),
+    ]
+    query = "، ".join(b for b in bits if b).strip("، ")
+    if not query:
+        query = "عطر محبوب با کیفیت"
+    return query, int(budget)
+
+
+def _is_chat_smalltalk(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    greetings = [
+        "سلام",
+        "درود",
+        "صبح بخیر",
+        "ظهر بخیر",
+        "عصر بخیر",
+        "شب بخیر",
+        "خوبی",
+        "خوبید",
+        "چطوری",
+        "چه خبر",
+        "مرسی",
+        "ممنون",
+        "hello",
+        "hi",
+        "hey",
+        "thanks",
+    ]
+    # Pure greeting / courtesy without perfume intent
+    if any(g in t for g in greetings):
+        perfume_cues = ["عطر", "مردانه", "زنانه", "بودجه", "میلیون", "رایحه", "مهمانی", "وانیل", "عود"]
+        if not any(c in t for c in perfume_cues) and len(t) < 40:
+            return True
+    return False
+
+
+def _match_chat_option(text: str, options: list) -> str | None:
+    t = (text or "").strip().lower()
+    if not t:
+        return None
+    for opt in options:
+        if t == opt.lower() or t in opt.lower() or opt.lower() in t:
+            return opt
+    return None
+
+
+def _parse_chat_budget(text: str):
+    parsed = parse_budget_millions(text)
+    if parsed:
+        return parsed
+    normalized = _normalize_budget_text(text)
+    match = re.fullmatch(r"\s*([0-9]{1,12}(?:[./][0-9]{1,6})?)\s*(?:تومان)?\s*", normalized)
+    if not match:
+        return None
+    amount = float(match[1].replace("/", "."))
+    if 0 < amount <= 200:
+        return round(amount * 1_000_000)
+    if amount >= 1_000_000:
+        return int(amount)
+    return None
+
+
+def _interpret_chat_answer(key: str, text: str, options: list) -> tuple[bool, str | None, str]:
+    """
+    Validate free-text against current question.
+    Returns (accepted, normalized_value, bot_reply_if_rejected_or_ack).
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False, None, "لطفاً یک جواب بنویس یا از گزینه‌ها یکی را انتخاب کن."
+
+    if _is_chat_smalltalk(raw):
+        return (
+            False,
+            None,
+            "سلام، خوبم ممنونم 🌿 برای اینکه عطر مناسبت را پیدا کنم، لطفاً به همین سؤال جواب بده "
+            "(از دکمه‌ها بزن یا کوتاه بنویس).",
+        )
+
+    # Numeric budgets take precedence over partial matches to preset amounts.
+    if key == "budget" and raw not in options:
+        parsed = _parse_chat_budget(raw)
+        if parsed:
+            formatted = f"{parsed / 1_000_000:.6f}".rstrip("0").rstrip(".")
+            label = f"تا {formatted} میلیون"
+            return True, label, f"باشه، سقف بودجه {formatted} میلیون تومان."
+
+    hit = _match_chat_option(raw, options) if key != "budget" else (raw if raw in options else None)
+    if hit:
+        return True, hit, f"باشه، «{hit}» ثبت شد."
+
+    # Keyword mapping per question
+    for keywords, label in CHAT_KEYWORDS.get(key, []):
+        if any(k in raw.lower() for k in keywords):
+            return True, label, f"باشه، «{label}» ثبت شد."
+
+    examples = "، ".join(options[:3])
+    return (
+        False,
+        None,
+        f"متوجه منظورت از نظر این سؤال نشدم. یکی از گزینه‌ها را بزن یا مثلاً بنویس: {examples}",
+    )
+
+
 with st.spinner("در حال آماده‌سازی مشاور عطر خلیفه‌چی..."):
-    warm_rag()
+    try:
+        warm_rag()
+    except Exception:
+        st.error("آماده‌سازی فهرست عطرها ممکن نشد. تنظیمات پایگاه داده و مدل را بررسی کنید.")
+        st.stop()
 
 if "query" not in st.session_state:
     st.session_state.query = ""
@@ -962,6 +1320,8 @@ if "picked_perfume" not in st.session_state:
 if "scent_desc" not in st.session_state:
     st.session_state.scent_desc = ""
 
+_init_chatbot_state()
+
 st.markdown(
     """
 <div class="hero">
@@ -969,11 +1329,12 @@ st.markdown(
     <p class="brand">خلیفه‌چی</p>
     <div class="hero-rule"></div>
     <p class="hero-lead">مشاور هوشمند عطر</p>
-    <p class="hero-sub">سه روش برای پیدا کردن عطر: نیاز، انتخاب از لیست، یا توصیف رایحه.</p>
+    <p class="hero-sub">چهار روش: توصیف، مشابه، رایحه، یا چت‌بات راهنما.</p>
     <div class="hero-tags">
       <span class="hero-tag">جستجوی توصیفی</span>
       <span class="hero-tag">عطرهای مشابه</span>
       <span class="hero-tag">جستجو با توصیف</span>
+      <span class="hero-tag">چت‌بات مشاور</span>
     </div>
   </div>
 </div>
@@ -1036,11 +1397,11 @@ if window_open(
             label_visibility="collapsed",
         )
     with c2:
-        from_text = parsed_from_text is not None
-        label = "از متن" if from_text else "از اسلایدر"
+        label = "از متن" if parsed_from_text else "از اسلایدر"
+        displayed_budget = parsed_from_text or budget_fallback * 1_000_000
         st.markdown(
             f'<div class="budget-sync"><span><strong>{label}</strong>'
-            f"{format_price(budget_fallback * 1_000_000)} تومان</span></div>",
+            f"{format_price(displayed_budget)} تومان</span></div>",
             unsafe_allow_html=True,
         )
 
@@ -1074,7 +1435,7 @@ if window_open(
         else:
             budget = parse_budget_millions(text) or int(budget_fallback * 1_000_000)
             with st.spinner("دارم بین عطرها بر اساس توصیف و بودجه می‌گردم..."):
-                used_budget, items = recommend_items(text, budget=budget, limit=int(desc_limit))
+                used_budget, items = _get_recommendations(text, budget=budget, limit=int(desc_limit))
             if not items:
                 st.error("چیزی در این محدوده پیدا نشد. بودجه را کمی بالاتر ببر یا توصیف را عوض کن.")
                 st.session_state.desc_results = None
@@ -1117,7 +1478,11 @@ if window_open(
         unsafe_allow_html=True,
     )
 
-    catalog = load_perfume_catalog()
+    try:
+        catalog = load_perfume_catalog()
+    except Exception:
+        st.error("دسترسی به فهرست عطرها موقتاً ممکن نیست.")
+        catalog = []
     st.markdown('<p class="section-label">نام عطر مرجع</p>', unsafe_allow_html=True)
     perfume_filter = st.text_input(
         "نام عطر مرجع",
@@ -1193,8 +1558,8 @@ if window_open(
                         limit=int(sim_limit),
                         seed_name_hint=selected.get("name") or "",
                     )
-                except Exception as e:
-                    st.error(f"خطا در دریافت نتایج: {e}")
+                except Exception:
+                    st.error("دریافت نتایج موقتاً ممکن نیست.")
                     seed_meta, items = None, []
             if not seed_meta:
                 st.error("این عطر در فهرست پیدا نشد.")
@@ -1306,3 +1671,172 @@ if window_open(
             unsafe_allow_html=True,
         )
         render_perfume_cards(payload["items"], rank_prefix="شبیه")
+
+st.markdown('<div class="section-gap"></div>', unsafe_allow_html=True)
+
+# ---------------------------------------------------------------------------
+# Section 4 — guided chatbot consultant (purple)
+# ---------------------------------------------------------------------------
+if window_open(
+    "purple",
+    "چت‌بات مشاور عطر",
+    "۵ سؤال کاربردی می‌پرسم، جمع‌بندی می‌کنم، بعد به تعدادی که بگی پیشنهاد می‌دهم",
+    "win_chat_open",
+    default=False,
+):
+    st.markdown(
+        '<p class="hint">مثل حرف زدن با مشاور فروش: قدم‌به‌قدم جواب بده، آخر جمع‌بندی می‌کنم.</p>',
+        unsafe_allow_html=True,
+    )
+
+    step = int(st.session_state.chat_step)
+    answers = st.session_state.chat_answers
+
+    # Seed first question once
+    if step == 0 and len(st.session_state.chat_messages) == 1:
+        _chat_append("bot", CHAT_QUESTIONS[0]["text"])
+
+    _render_chat_messages()
+
+    def _accept_chat_answer(value: str, ack: str | None = None):
+        q = CHAT_QUESTIONS[st.session_state.chat_step]
+        st.session_state.chat_answers[q["key"]] = value
+        _chat_append("user", value)
+        if ack:
+            _chat_append("bot", ack)
+        st.session_state.chat_step = int(st.session_state.chat_step) + 1
+        nxt = int(st.session_state.chat_step)
+        if nxt < len(CHAT_QUESTIONS):
+            _chat_append("bot", CHAT_QUESTIONS[nxt]["text"])
+        else:
+            _chat_append("bot", _build_chat_summary(st.session_state.chat_answers))
+            _chat_append(
+                "bot",
+                "عالیه. حالا بگو چند تا عطر برات پیشنهاد بدم؟ (مثلاً ۳ تا ۱۰)",
+            )
+        st.rerun()
+
+    # ---- answering phase (5 questions) ----
+    if step < len(CHAT_QUESTIONS):
+        q = CHAT_QUESTIONS[step]
+        st.markdown(
+            f'<p class="section-label">گزینه‌های سؤال {step + 1}</p>',
+            unsafe_allow_html=True,
+        )
+        opt_cols = st.columns(2)
+        for i, opt in enumerate(q["options"]):
+            with opt_cols[i % 2]:
+                if st.button(opt, key=f"chat_opt_{step}_{i}", use_container_width=True):
+                    _accept_chat_answer(opt, ack=f"باشه، «{opt}» ثبت شد.")
+
+        st.markdown('<div class="form-gap"></div>', unsafe_allow_html=True)
+        st.markdown(
+            '<p class="section-label">یا خودت بنویس (باید به همین سؤال مربوط باشد)</p>',
+            unsafe_allow_html=True,
+        )
+        free = st.text_input(
+            "پاسخ آزاد",
+            key=f"chat_free_{step}",
+            label_visibility="collapsed",
+            placeholder=f"مثلاً: {q['options'][0]}",
+        )
+        if st.button("ارسال پاسخ متنی", key=f"chat_free_send_{step}", use_container_width=True):
+            text = (free or "").strip()
+            if not text:
+                st.warning("اول یک پاسخ بنویس یا از گزینه‌ها یکی را انتخاب کن.")
+            else:
+                ok, normalized, bot_msg = _interpret_chat_answer(
+                    q["key"], text, q["options"]
+                )
+                _chat_append("user", text)
+                if not ok:
+                    _chat_append("bot", bot_msg)
+                    _chat_append("bot", q["text"])
+                    st.rerun()
+                else:
+                    # Replace raw text bubble value with normalized for cleaner history? keep raw user, store normalized
+                    st.session_state.chat_answers[q["key"]] = normalized
+                    # undo duplicate accept path — manually advance
+                    _chat_append("bot", bot_msg or f"باشه، «{normalized}» ثبت شد.")
+                    st.session_state.chat_step = int(st.session_state.chat_step) + 1
+                    nxt = int(st.session_state.chat_step)
+                    if nxt < len(CHAT_QUESTIONS):
+                        _chat_append("bot", CHAT_QUESTIONS[nxt]["text"])
+                    else:
+                        _chat_append("bot", _build_chat_summary(st.session_state.chat_answers))
+                        _chat_append(
+                            "bot",
+                            "عالیه. حالا بگو چند تا عطر برات پیشنهاد بدم؟ (مثلاً ۳ تا ۱۰)",
+                        )
+                    st.rerun()
+
+    # ---- ask how many perfumes ----
+    elif step == len(CHAT_QUESTIONS):
+        st.markdown(
+            '<p class="section-label">چند تا عطر برات بیارم؟</p>',
+            unsafe_allow_html=True,
+        )
+        c_count, c_go = st.columns([1, 2], gap="medium")
+        with c_count:
+            chat_n = st.number_input(
+                "تعداد پیشنهاد چت‌بات",
+                min_value=3,
+                max_value=15,
+                value=int(st.session_state.chat_count or 5),
+                step=1,
+                key="chat_count_input",
+                label_visibility="collapsed",
+            )
+        with c_go:
+            go_chat = st.button(
+                "پیشنهاد عطرها را نشان بده",
+                type="primary",
+                use_container_width=True,
+                key="go_chat_recommend",
+            )
+        if go_chat:
+            st.session_state.chat_count = int(chat_n)
+            _chat_append("user", f"{int(chat_n)} عطر می‌خوام")
+            query, budget = _build_chat_query(st.session_state.chat_answers)
+            with st.spinner("دارم بر اساس جواب‌هات پیشنهاد آماده می‌کنم..."):
+                used_budget, items = _get_recommendations(
+                    query, budget=budget, limit=int(chat_n)
+                )
+            if not items:
+                _chat_append(
+                    "bot",
+                    "چیزی در این محدوده پیدا نشد. می‌تونی چت را از اول شروع کنی یا بودجه را بالاتر بگیری.",
+                )
+                st.session_state.chat_results = None
+            else:
+                _chat_append(
+                    "bot",
+                    f"بر اساس جمع‌بندی، {len(items)} پیشنهاد برات آوردم. لینک خرید هم زیر هر کارت هست.",
+                )
+                st.session_state.chat_results = {
+                    "query": query,
+                    "budget": used_budget,
+                    "items": items,
+                    "summary": _build_chat_summary(st.session_state.chat_answers),
+                }
+            st.session_state.chat_step = len(CHAT_QUESTIONS) + 1
+            st.rerun()
+
+    # ---- done: show results + restart ----
+    else:
+        if st.session_state.chat_results:
+            payload = st.session_state.chat_results
+            st.markdown(
+                f"""
+<div class="summary summary-chat">
+  {escape(payload.get("summary") or "").replace(chr(10), "<br>")}
+  <br>سقف بودجه: <strong>{format_price(payload["budget"])} تومان</strong> —
+  <strong>{len(payload["items"])}</strong> پیشنهاد از چت‌بات.
+</div>
+""",
+                unsafe_allow_html=True,
+            )
+            render_perfume_cards(payload["items"], rank_prefix="پیشنهاد چت")
+        if st.button("شروع دوباره چت‌بات", key="chat_reset", use_container_width=True):
+            _reset_chatbot()
+            st.rerun()
