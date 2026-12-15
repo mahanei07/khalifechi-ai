@@ -327,21 +327,27 @@ def _build_vector_store():
 
 
 def _save_vector_cache(store, docs):
-    import numpy as np
-
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    metadata = json.dumps({
-        "model": LOCAL_EMBEDDING_MODEL,
-        "documents": [doc.model_dump() for doc in docs],
-    }, ensure_ascii=False)
     with NamedTemporaryFile(dir=CACHE_DIR, suffix=".npz", delete=False) as tmp:
         tmp_path = Path(tmp.name)
     try:
-        np.savez_compressed(tmp_path, metadata=metadata,
-                            vectors=store.index.reconstruct_n(0, len(docs)))
+        _write_vector_cache(tmp_path, docs, store.index.reconstruct_n(0, len(docs)))
         tmp_path.replace(CACHE_DIR / CACHE_FILENAME)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _write_vector_cache(path, docs, vectors, docstore_ids=None):
+    import numpy as np
+
+    metadata = {
+        "model": LOCAL_EMBEDDING_MODEL,
+        "documents": [doc.model_dump() for doc in docs],
+    }
+    if docstore_ids is not None:
+        metadata["docstore_ids"] = docstore_ids
+    np.savez_compressed(path, metadata=json.dumps(metadata, ensure_ascii=False, allow_nan=False),
+                        vectors=vectors)
 
 
 def _load_vector_cache(path):
@@ -360,11 +366,15 @@ def _load_vector_cache(path):
     if (vectors.ndim != 2 or vectors.shape[0] != len(docs) or not vectors.size
             or vectors.dtype != np.float32 or not np.isfinite(vectors).all()):
         raise ValueError("Invalid cached vectors")
+    doc_ids = metadata.get("docstore_ids", [str(i) for i in range(len(docs))])
+    if (not isinstance(doc_ids, list) or len(doc_ids) != len(docs)
+            or any(not isinstance(doc_id, str) for doc_id in doc_ids)
+            or len(set(doc_ids)) != len(docs)):
+        raise ValueError("Invalid cached document IDs")
     index = faiss.IndexFlatL2(vectors.shape[1])
     index.add(vectors)
-    doc_ids = {i: str(i) for i in range(len(docs))}
-    return FAISS(_get_embeddings(), index,
-                 InMemoryDocstore({doc_ids[i]: doc for i, doc in enumerate(docs)}), doc_ids)
+    return FAISS(_get_embeddings(), index, InMemoryDocstore(dict(zip(doc_ids, docs))),
+                 dict(enumerate(doc_ids)))
 
 
 def _resolve_device():

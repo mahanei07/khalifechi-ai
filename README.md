@@ -87,7 +87,19 @@ python -m streamlit run app.py
 
 For the budget-aware workflow, try `عطر خنک و مرکباتی برای تابستان تا ۸ میلیون تومان` (a cool, citrusy summer fragrance up to 8 million tomans). Open the comparison workflow to choose a reference from your own catalog, or use the guided consultation for an interactive walkthrough.
 
-The new cache format stores metadata as JSON and vectors as numeric arrays. Existing legacy pickle caches are ignored and a fresh index is built from the configured catalog. The cache includes catalog descriptions, product links, and prices, so keep it private.
+The application loads `.cache/faiss/catalog-v1.npz` with pickle disabled. It rebuilds from the configured database if the NPZ is missing or invalid, even if a legacy cache is present. The cache includes catalog descriptions, product links, and prices, so keep it private.
+
+### One-time migration of a local FAISS cache
+
+Use the migration for the `index.faiss` and `index.pkl` pair you generated locally. A malicious pickle can execute code with your account's permissions during deserialization. The converter limits which classes can be loaded and requires explicit approval. Approve only files whose origin and integrity you trust.
+
+From the project directory, specify the model originally used to build the legacy cache. The example uses the project's default model. The same model must be configured locally and its files must already be available offline.
+
+```powershell
+python migrate_faiss_cache.py --source-model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 --approve-legacy-pickle
+```
+
+The legacy files contain no model identifier. The converter checks the declared model against local configuration and compares sampled document embeddings against the original vectors. It verifies every document, document ID, row mapping, and float32 vector through the application loader before publishing the NPZ. It preserves both legacy files, refuses to overwrite an existing NPZ, and runs without a database connection. Set `USE_LOCAL_CACHE=true` and `REBUILD_VECTORS=false` to reuse the NPZ on restart. Live catalog features may still query PostgreSQL.
 
 ## Tests
 

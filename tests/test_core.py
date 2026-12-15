@@ -1,4 +1,5 @@
 import os
+import pickle
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -145,6 +146,64 @@ class CacheTests(OfflineTest):
             self.assertIs(engine.get_vector_store(), build.return_value)
             self.assertTrue(legacy.is_file())
             build.assert_called_once_with()
+
+
+class LegacyCacheMigrationTests(OfflineTest):
+    def test_requires_approval_before_migration(self):
+        import migrate_faiss_cache as migration
+
+        with patch.object(migration, "_migrate") as migrate, \
+                patch("sys.stderr"), self.assertRaises(SystemExit) as result:
+            migration.main(["--source-model", engine.LOCAL_EMBEDDING_MODEL])
+        self.assertEqual(result.exception.code, 2)
+        migrate.assert_not_called()
+
+    def test_rejects_an_unexpected_pickle_global(self):
+        from io import BytesIO
+
+        from migrate_faiss_cache import LegacyCacheUnpickler
+
+        with self.assertRaises(pickle.UnpicklingError):
+            LegacyCacheUnpickler(BytesIO(pickle.dumps(complex(1, 2)))).load()
+
+    def test_preserves_legacy_docs_vectors_and_ids(self):
+        import faiss
+        import numpy as np
+        from langchain_community.docstore.in_memory import InMemoryDocstore
+        from langchain_community.vectorstores import FAISS
+
+        import migrate_faiss_cache as migration
+
+        embeddings = SyntheticEmbeddings()
+        docs = [Document(id="original", page_content="vanilla", metadata={"nested": ["رایحه", 1]}),
+                Document(page_content="citrus", metadata={"price": 123.5})]
+        ids = ["second", "first"]
+        store = FAISS.from_documents(docs, embeddings, ids=ids)
+        store.docstore = InMemoryDocstore(dict(zip(ids, docs)))
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(engine, "EMBEDDING_BACKEND", "local"), \
+                patch.object(engine, "_get_embeddings", return_value=embeddings):
+            folder = Path(tmp)
+            faiss_file = folder / "index.faiss"
+            pickle_file = folder / "index.pkl"
+            faiss_file.write_bytes(faiss.serialize_index(store.index).tobytes())
+            pickle_file.write_bytes(pickle.dumps((store.docstore, store.index_to_docstore_id)))
+            original = (faiss_file.read_bytes(), pickle_file.read_bytes())
+
+            with patch.object(embeddings, "embed_documents", return_value=[[0.0, 0.0]] * 2):
+                with self.assertRaisesRegex(migration.MigrationError, "sampled legacy embeddings"):
+                    migration._migrate(engine, folder, engine.LOCAL_EMBEDDING_MODEL)
+            self.assertFalse((folder / engine.CACHE_FILENAME).exists())
+            self.assertEqual(migration._migrate(engine, folder, engine.LOCAL_EMBEDDING_MODEL), (2, 2, 2))
+            restored = engine._load_vector_cache(folder / engine.CACHE_FILENAME)
+            self.assertEqual(restored.index_to_docstore_id, {0: "second", 1: "first"})
+            self.assertEqual([restored.docstore.search(doc_id) for doc_id in ids], docs)
+            np.testing.assert_array_equal(restored.index.reconstruct_n(), store.index.reconstruct_n())
+            self.assertEqual((faiss_file.read_bytes(), pickle_file.read_bytes()), original)
+            with patch.object(migration, "_read_legacy_documents") as read:
+                with self.assertRaisesRegex(migration.MigrationError, "already exists"):
+                    migration._migrate(engine, folder, engine.LOCAL_EMBEDDING_MODEL)
+                read.assert_not_called()
 
 
 class DatabaseTests(OfflineTest):
